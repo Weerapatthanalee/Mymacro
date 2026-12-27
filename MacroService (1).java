@@ -1,0 +1,367 @@
+package m;
+
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.graphics.*;
+import android.os.*;
+import android.view.*;
+import android.view.accessibility.AccessibilityEvent;
+import android.widget.*;
+import java.util.*;
+import java.io.*;
+
+public class MacroService extends AccessibilityService {
+    static class Step { float x1, y1, x2, y2, x3, y3, x4, y4; long wait, dur; boolean two; }
+    static class Img { int x, y; Bitmap b; }
+    final List<Step> steps = new ArrayList<>();
+    final Handler h = new Handler(Looper.getMainLooper());
+    WindowManager wm;
+    View panel, layer;
+    WindowManager.LayoutParams layerLp;
+    Img start, stop;
+    int run = 0;
+    long last;
+
+    public void onAccessibilityEvent(AccessibilityEvent e) {}
+    public void onInterrupt() {}
+
+    protected void onServiceConnected() {
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        showPanel();
+        load();
+    }
+
+    WindowManager.LayoutParams lp(int w, int ht) {
+        WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, ht,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT);
+        p.gravity = Gravity.TOP | Gravity.LEFT;
+        p.layoutInDisplayCutoutMode = 3;
+        return p;
+    }
+
+    Button rec;
+    boolean recording = false;
+
+    void showPanel() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        Button[] fold = new Button[1];
+        fold[0] = add(root, "–", () -> {
+            boolean open = body.getVisibility() == View.VISIBLE;
+            body.setVisibility(open ? View.GONE : View.VISIBLE);
+            fold[0].setText(open ? "≡" : "–");
+        });
+        add(body, "+", this::pick);
+        rec = add(body, "●", () -> {
+            if (recording) halt();
+            else { record(); recording = true; rec.setText("■"); }
+        });
+        add(body, "▶", this::play);
+        add(body, "✕", this::halt);
+        add(body, "💾", this::save);
+        root.addView(body);
+        panel = root;
+        wm.addView(panel, lp(-2, -2));
+    }
+
+    Button add(LinearLayout l, String text, Runnable r) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(20);
+        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
+        d.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        d.setColor(0xCC333333);
+        b.setBackground(d);
+        b.setTextColor(Color.WHITE);
+        b.setOnClickListener(v -> r.run());
+        l.addView(b, new LinearLayout.LayoutParams(130, 130));
+        return b;
+    }
+
+    void save() {
+        halt();
+        try (DataOutputStream o = new DataOutputStream(openFileOutput("macro.dat", MODE_PRIVATE))) {
+            o.writeInt(steps.size());
+            for (Step t : steps) {
+                o.writeFloat(t.x1); o.writeFloat(t.y1); o.writeFloat(t.x2); o.writeFloat(t.y2);
+                o.writeLong(t.wait); o.writeLong(t.dur);
+                o.writeBoolean(t.two);
+                o.writeFloat(t.x3); o.writeFloat(t.y3); o.writeFloat(t.x4); o.writeFloat(t.y4);
+            }
+            writeImg(o, start);
+            writeImg(o, stop);
+            toast("บันทึกแล้ว");
+        } catch (IOException e) { toast("บันทึกไม่สำเร็จ"); }
+    }
+
+    void writeImg(DataOutputStream o, Img i) throws IOException {
+        o.writeBoolean(i != null);
+        if (i == null) return;
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        i.b.compress(Bitmap.CompressFormat.PNG, 100, png);
+        o.writeInt(i.x); o.writeInt(i.y); o.writeInt(png.size());
+        png.writeTo(o);
+    }
+
+    Img readImg(DataInputStream in) throws IOException {
+        if (!in.readBoolean()) return null;
+        Img i = new Img();
+        i.x = in.readInt(); i.y = in.readInt();
+        byte[] data = new byte[in.readInt()];
+        in.readFully(data);
+        i.b = BitmapFactory.decodeByteArray(data, 0, data.length);
+        return i;
+    }
+
+    void load() {
+        try (DataInputStream in = new DataInputStream(openFileInput("macro.dat"))) {
+            for (int n = in.readInt(); n > 0; n--) {
+                Step t = new Step();
+                t.x1 = in.readFloat(); t.y1 = in.readFloat(); t.x2 = in.readFloat(); t.y2 = in.readFloat();
+                t.wait = in.readLong(); t.dur = in.readLong();
+                t.two = in.readBoolean();
+                t.x3 = in.readFloat(); t.y3 = in.readFloat(); t.x4 = in.readFloat(); t.y4 = in.readFloat();
+                steps.add(t);
+            }
+            start = readImg(in);
+            stop = readImg(in);
+        } catch (FileNotFoundException e) {
+            // ยังไม่เคยบันทึก
+        } catch (IOException e) { toast("โหลดค่าเดิมไม่สำเร็จ"); }
+    }
+
+    void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+    void halt() {
+        run++;
+        recording = false;
+        if (rec != null) rec.setText("●");
+        if (layer != null) { wm.removeView(layer); layer = null; }
+        toast("หยุดแล้ว");
+    }
+
+    void cover(View v, int color) {
+        layer = v;
+        v.setBackgroundColor(color);
+        layerLp = lp(-1, -1);
+        wm.addView(layer, layerLp);
+        wm.removeView(panel);
+        wm.addView(panel, lp(-2, -2));
+    }
+
+    interface Shot { void got(Bitmap b); }
+
+    void shot(Shot s) {
+        takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+            public void onSuccess(ScreenshotResult r) {
+                Bitmap hw = Bitmap.wrapHardwareBuffer(r.getHardwareBuffer(), r.getColorSpace());
+                s.got(hw.copy(Bitmap.Config.ARGB_8888, false));
+                r.getHardwareBuffer().close();
+            }
+            public void onFailure(int code) { s.got(null); }
+        });
+    }
+
+    void pick() {
+        halt();
+        panel.setVisibility(View.INVISIBLE);
+        h.postDelayed(() -> shot(full -> {
+            panel.setVisibility(View.VISIBLE);
+            if (full == null) { toast("แคปจอไม่ได้ ลองใหม่"); return; }
+            Rect box = new Rect();
+            Paint pen = new Paint();
+            pen.setStyle(Paint.Style.STROKE);
+            pen.setStrokeWidth(5);
+            pen.setColor(Color.RED);
+            View v = new View(this) {
+                protected void onDraw(Canvas c) { c.drawRect(box, pen); }
+            };
+            int[] from = new int[2];
+            v.setOnTouchListener((view, e) -> {
+                int x = Math.max(0, Math.min((int) e.getRawX(), full.getWidth()));
+                int y = Math.max(0, Math.min((int) e.getRawY(), full.getHeight()));
+                if (e.getAction() == MotionEvent.ACTION_DOWN) { from[0] = x; from[1] = y; }
+                box.set(Math.min(x, from[0]), Math.min(y, from[1]), Math.max(x, from[0]), Math.max(y, from[1]));
+                view.invalidate();
+                if (e.getAction() != MotionEvent.ACTION_UP) return true;
+                if (box.width() < 20 || box.height() < 20) { toast("กรอบเล็กไป ลากใหม่"); return true; }
+                Img i = new Img();
+                i.x = box.left;
+                i.y = box.top;
+                i.b = Bitmap.createBitmap(full, box.left, box.top, box.width(), box.height());
+                choose(i);
+                return true;
+            });
+            cover(v, 0x22FFFF00);
+            toast("ลากกรอบครอบจุดที่จะให้จำ");
+        }), 300);
+    }
+
+    void choose(Img i) {
+        wm.removeView(layer);
+        LinearLayout box = new LinearLayout(this);
+        box.setGravity(Gravity.CENTER);
+        ImageView pic = new ImageView(this);
+        pic.setImageBitmap(i.b);
+        box.addView(pic, new LinearLayout.LayoutParams(240, 240));
+        choice(box, "Start", () -> start = i);
+        choice(box, "End", () -> stop = i);
+        cover(box, 0xAA000000);
+    }
+
+    void choice(LinearLayout box, String text, Runnable save) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setOnClickListener(v -> {
+            save.run();
+            wm.removeView(layer);
+            layer = null;
+            toast("บันทึกรูป " + text);
+        });
+        box.addView(b);
+    }
+
+    void record() {
+        halt();
+        steps.clear();
+        last = SystemClock.uptimeMillis();
+        View v = new View(this);
+        Step[] s = new Step[1];
+        int[] id = new int[2];
+        v.setOnTouchListener((view, e) -> {
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                s[0] = new Step();
+                id[0] = e.getPointerId(0);
+                s[0].x1 = e.getRawX(); s[0].y1 = e.getRawY();
+                s[0].wait = e.getDownTime() - last;
+                return true;
+            }
+            Step t = s[0];
+            if (t == null) return true;
+            if (action == MotionEvent.ACTION_POINTER_DOWN && !t.two) {
+                int k = e.getActionIndex();
+                t.two = true;
+                id[1] = e.getPointerId(k);
+                t.x3 = e.getRawX(k); t.y3 = e.getRawY(k);
+            }
+            if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) {
+                int k = e.findPointerIndex(id[0]);
+                if (k >= 0 && (action == MotionEvent.ACTION_UP || e.getActionIndex() == k)) {
+                    t.x2 = e.getRawX(k); t.y2 = e.getRawY(k);
+                }
+                int m = t.two ? e.findPointerIndex(id[1]) : -1;
+                if (m >= 0 && (action == MotionEvent.ACTION_UP || e.getActionIndex() == m)) {
+                    t.x4 = e.getRawX(m); t.y4 = e.getRawY(m);
+                }
+                // ยกนิ้วแรกของคู่ ให้จำตำแหน่งอีกนิ้วตอนนั้นด้วย
+                if (action == MotionEvent.ACTION_POINTER_UP && t.two) {
+                    int a0 = e.findPointerIndex(id[0]), a1 = e.findPointerIndex(id[1]);
+                    if (a0 >= 0 && a1 >= 0) {
+                        t.x2 = e.getRawX(a0); t.y2 = e.getRawY(a0);
+                        t.x4 = e.getRawX(a1); t.y4 = e.getRawY(a1);
+                    }
+                }
+            }
+            if (action == MotionEvent.ACTION_UP) {
+                t.dur = Math.max(t.two ? 300 : 50, e.getEventTime() - e.getDownTime());
+                steps.add(t);
+                s[0] = null;
+                pass(t);
+            }
+            return true;
+        });
+        cover(v, 0x11FF0000);
+        toast("กำลังอัด กด ■ เพื่อจบ");
+    }
+
+    void touchable(boolean on) {
+        if (layer == null) return;
+        int f = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        layerLp.flags = on ? layerLp.flags & ~f : layerLp.flags | f;
+        wm.updateViewLayout(layer, layerLp);
+    }
+
+    // ส่งการแตะต่อไปให้เกมระหว่างอัด
+    void pass(Step s) {
+        touchable(false);
+        h.postDelayed(() -> {
+            gesture(s);
+            h.postDelayed(() -> { touchable(true); last = SystemClock.uptimeMillis(); }, s.dur + 100);
+        }, 100);
+    }
+
+    void gesture(Step s) {
+        GestureDescription.Builder g = new GestureDescription.Builder();
+        stroke(g, s.x1, s.y1, s.x2, s.y2, s.dur);
+        if (s.two) stroke(g, s.x3, s.y3, s.x4, s.y4, s.dur);
+        dispatchGesture(g.build(), null, null);
+    }
+
+    void stroke(GestureDescription.Builder g, float ax, float ay, float bx, float by, long dur) {
+        Path p = new Path();
+        p.moveTo(Math.max(0, ax), Math.max(0, ay));
+        p.lineTo(Math.max(0, bx), Math.max(0, by));
+        g.addStroke(new GestureDescription.StrokeDescription(p, 0, dur));
+    }
+
+    boolean sees(Bitmap full, Img i) {
+        if (full == null) return false;
+        int w = i.b.getWidth(), ht = i.b.getHeight();
+        if (i.x + w > full.getWidth() || i.y + ht > full.getHeight()) return false;
+        int sx = Math.max(1, w / 60), sy = Math.max(1, ht / 60);
+        long diff = 0, n = 0;
+        for (int x = 0; x < w; x += sx)
+            for (int y = 0; y < ht; y += sy) {
+                int a = full.getPixel(i.x + x, i.y + y), b = i.b.getPixel(x, y);
+                diff += Math.abs(Color.red(a) - Color.red(b))
+                      + Math.abs(Color.green(a) - Color.green(b))
+                      + Math.abs(Color.blue(a) - Color.blue(b));
+                n++;
+            }
+        return diff / n < 40;
+    }
+
+    void play() {
+        halt();
+        if (start == null || steps.isEmpty()) { toast("ต้องมีรูปเริ่ม และอัดก่อน"); return; }
+        toast("รอเห็นรูปเริ่ม...");
+        waitStart(run);
+    }
+
+    void waitStart(int id) {
+        if (id != run) return;
+        shot(full -> {
+            if (id != run) return;
+            if (sees(full, start)) { next(id, 0); watchStop(id); }
+            else h.postDelayed(() -> waitStart(id), 1000);
+        });
+    }
+
+    void watchStop(int id) {
+        if (id != run || stop == null) return;
+        h.postDelayed(() -> shot(full -> {
+            if (id != run) return;
+            if (sees(full, stop)) {
+                run++;
+                toast("จบรอบ รอรูป Start ใหม่");
+                waitStart(run);
+            } else watchStop(id);
+        }), 1000);
+    }
+
+    void next(int id, int n) {
+        Step s = steps.get(n);
+        h.postDelayed(() -> {
+            if (id != run) return;
+            gesture(s);
+            h.postDelayed(() -> next(id, (n + 1) % steps.size()), s.dur);
+        }, Math.max(200, s.wait));
+    }
+}
