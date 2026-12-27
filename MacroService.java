@@ -12,7 +12,8 @@ import java.io.*;
 
 public class MacroService extends AccessibilityService {
     static class Step { float x1, y1, x2, y2, x3, y3, x4, y4; long wait, dur; boolean two; }
-    static class Img { int x, y; Bitmap b; }
+    static class Img { int x, y, tx, ty; Bitmap b; }
+    int hits = 0;
     final List<Step> steps = new ArrayList<>();
     final Handler h = new Handler(Looper.getMainLooper());
     WindowManager wm;
@@ -108,14 +109,14 @@ public class MacroService extends AccessibilityService {
         if (i == null) return;
         ByteArrayOutputStream png = new ByteArrayOutputStream();
         i.b.compress(Bitmap.CompressFormat.PNG, 100, png);
-        o.writeInt(i.x); o.writeInt(i.y); o.writeInt(png.size());
+        o.writeInt(i.x); o.writeInt(i.y); o.writeInt(i.tx); o.writeInt(i.ty); o.writeInt(png.size());
         png.writeTo(o);
     }
 
     Img readImg(DataInputStream in) throws IOException {
         if (!in.readBoolean()) return null;
         Img i = new Img();
-        i.x = in.readInt(); i.y = in.readInt();
+        i.x = in.readInt(); i.y = in.readInt(); i.tx = in.readInt(); i.ty = in.readInt();
         byte[] data = new byte[in.readInt()];
         in.readFully(data);
         i.b = BitmapFactory.decodeByteArray(data, 0, data.length);
@@ -217,6 +218,8 @@ public class MacroService extends AccessibilityService {
         choice(box, "Start", () -> start = i);
         choice(box, "End", () -> stop = i);
         choice(box, "Retry", () -> {
+            i.tx = i.x + i.b.getWidth() / 2;
+            i.ty = i.y + i.b.getHeight() / 2;
             taps.clear();
             taps.add(i);
         });
@@ -227,10 +230,10 @@ public class MacroService extends AccessibilityService {
         Button b = new Button(this);
         b.setText(text);
         b.setOnClickListener(v -> {
-            save.run();
             wm.removeView(layer);
             layer = null;
             toast("บันทึกรูป " + text);
+            save.run();
         });
         box.addView(b);
     }
@@ -319,25 +322,29 @@ public class MacroService extends AccessibilityService {
         g.addStroke(new GestureDescription.StrokeDescription(p, 0, dur));
     }
 
+    // เทียบทุกพิกเซลทั้งสีและตัวอักษร ยอมให้ต่างได้ไม่เกิน 4%
     boolean sees(Bitmap full, Img i) {
         if (full == null) return false;
         int w = i.b.getWidth(), ht = i.b.getHeight();
         if (i.x + w > full.getWidth() || i.y + ht > full.getHeight()) return false;
-        int sx = Math.max(1, w / 60), sy = Math.max(1, ht / 60);
-        long diff = 0, n = 0;
-        for (int x = 0; x < w; x += sx)
-            for (int y = 0; y < ht; y += sy) {
-                int a = full.getPixel(i.x + x, i.y + y), b = i.b.getPixel(x, y);
-                diff += Math.abs(Color.red(a) - Color.red(b))
-                      + Math.abs(Color.green(a) - Color.green(b))
-                      + Math.abs(Color.blue(a) - Color.blue(b));
-                n++;
+        int[] now = new int[w * ht], saved = new int[w * ht];
+        full.getPixels(now, 0, w, i.x, i.y, w, ht);
+        i.b.getPixels(saved, 0, w, 0, 0, w, ht);
+        int bad = 0, max = w * ht / 25;
+        for (int k = 0; k < now.length; k++) {
+            int a = now[k], b = saved[k];
+            if (Math.abs(Color.red(a) - Color.red(b)) > 30
+                    || Math.abs(Color.green(a) - Color.green(b)) > 30
+                    || Math.abs(Color.blue(a) - Color.blue(b)) > 30) {
+                if (++bad > max) return false;
             }
-        return diff / n < 40;
+        }
+        return true;
     }
 
     void play() {
         halt();
+        hits = 0;
         if (start == null || steps.isEmpty()) { toast("ต้องมีรูปเริ่ม และอัดก่อน"); return; }
         toast("รอเห็นรูปเริ่ม...");
         waitStart(run);
@@ -353,12 +360,13 @@ public class MacroService extends AccessibilityService {
         if (id != run) return;
         shot(full -> {
             if (id != run) return;
-            if (sees(full, start)) { next(id, 0); watchStop(id); return; }
+            if (sees(full, start)) { hits = 0; next(id, 0); watchStop(id); return; }
             Img i = found(full);
-            if (i != null) {
+            hits = i != null ? hits + 1 : 0;
+            if (hits >= 2) {
                 Step t = new Step();
-                t.x1 = t.x2 = i.x + i.b.getWidth() / 2f;
-                t.y1 = t.y2 = i.y + i.b.getHeight() / 2f;
+                t.x1 = t.x2 = i.tx;
+                t.y1 = t.y2 = i.ty;
                 t.dur = 80;
                 gesture(t);
             }
@@ -370,7 +378,9 @@ public class MacroService extends AccessibilityService {
         if (id != run || (stop == null && taps.isEmpty())) return;
         h.postDelayed(() -> shot(full -> {
             if (id != run) return;
-            if ((stop != null && sees(full, stop)) || found(full) != null) {
+            hits = (stop != null && sees(full, stop)) || found(full) != null ? hits + 1 : 0;
+            if (hits >= 2) {
+                hits = 0;
                 run++;
                 toast("จบรอบ รอรูป Start ใหม่");
                 waitStart(run);
@@ -383,7 +393,7 @@ public class MacroService extends AccessibilityService {
         h.postDelayed(() -> {
             if (id != run) return;
             gesture(s);
-            h.postDelayed(() -> next(id, (n + 1) % steps.size()), s.dur);
+            if (n + 1 < steps.size()) h.postDelayed(() -> next(id, n + 1), s.dur);
         }, Math.max(200, s.wait));
     }
 }
