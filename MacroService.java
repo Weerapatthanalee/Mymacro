@@ -8,6 +8,7 @@ import android.view.*;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.*;
 import java.util.*;
+import java.io.*;
 
 public class MacroService extends AccessibilityService {
     static class Step { float x1, y1, x2, y2; long wait, dur; }
@@ -27,6 +28,7 @@ public class MacroService extends AccessibilityService {
     protected void onServiceConnected() {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         showPanel();
+        load();
     }
 
     WindowManager.LayoutParams lp(int w, int ht) {
@@ -62,6 +64,7 @@ public class MacroService extends AccessibilityService {
         });
         add(body, "▶", this::play);
         add(body, "✕", this::halt);
+        add(body, "💾", this::save);
         root.addView(body);
         panel = root;
         wm.addView(panel, lp(-2, -2));
@@ -79,6 +82,54 @@ public class MacroService extends AccessibilityService {
         b.setOnClickListener(v -> r.run());
         l.addView(b, new LinearLayout.LayoutParams(130, 130));
         return b;
+    }
+
+    void save() {
+        halt();
+        try (DataOutputStream o = new DataOutputStream(openFileOutput("macro.dat", MODE_PRIVATE))) {
+            o.writeInt(steps.size());
+            for (Step t : steps) {
+                o.writeFloat(t.x1); o.writeFloat(t.y1); o.writeFloat(t.x2); o.writeFloat(t.y2);
+                o.writeLong(t.wait); o.writeLong(t.dur);
+            }
+            writeImg(o, start);
+            writeImg(o, stop);
+            toast("บันทึกแล้ว");
+        } catch (IOException e) { toast("บันทึกไม่สำเร็จ"); }
+    }
+
+    void writeImg(DataOutputStream o, Img i) throws IOException {
+        o.writeBoolean(i != null);
+        if (i == null) return;
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        i.b.compress(Bitmap.CompressFormat.PNG, 100, png);
+        o.writeInt(i.x); o.writeInt(i.y); o.writeInt(png.size());
+        png.writeTo(o);
+    }
+
+    Img readImg(DataInputStream in) throws IOException {
+        if (!in.readBoolean()) return null;
+        Img i = new Img();
+        i.x = in.readInt(); i.y = in.readInt();
+        byte[] data = new byte[in.readInt()];
+        in.readFully(data);
+        i.b = BitmapFactory.decodeByteArray(data, 0, data.length);
+        return i;
+    }
+
+    void load() {
+        try (DataInputStream in = new DataInputStream(openFileInput("macro.dat"))) {
+            for (int n = in.readInt(); n > 0; n--) {
+                Step t = new Step();
+                t.x1 = in.readFloat(); t.y1 = in.readFloat(); t.x2 = in.readFloat(); t.y2 = in.readFloat();
+                t.wait = in.readLong(); t.dur = in.readLong();
+                steps.add(t);
+            }
+            start = readImg(in);
+            stop = readImg(in);
+        } catch (FileNotFoundException e) {
+            // ยังไม่เคยบันทึก
+        } catch (IOException e) { toast("โหลดค่าเดิมไม่สำเร็จ"); }
     }
 
     void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
@@ -119,18 +170,32 @@ public class MacroService extends AccessibilityService {
         h.postDelayed(() -> shot(full -> {
             panel.setVisibility(View.VISIBLE);
             if (full == null) { toast("แคปจอไม่ได้ ลองใหม่"); return; }
-            View v = new View(this);
+            Rect box = new Rect();
+            Paint pen = new Paint();
+            pen.setStyle(Paint.Style.STROKE);
+            pen.setStrokeWidth(5);
+            pen.setColor(Color.RED);
+            View v = new View(this) {
+                protected void onDraw(Canvas c) { c.drawRect(box, pen); }
+            };
+            int[] from = new int[2];
             v.setOnTouchListener((view, e) -> {
+                int x = Math.max(0, Math.min((int) e.getRawX(), full.getWidth()));
+                int y = Math.max(0, Math.min((int) e.getRawY(), full.getHeight()));
+                if (e.getAction() == MotionEvent.ACTION_DOWN) { from[0] = x; from[1] = y; }
+                box.set(Math.min(x, from[0]), Math.min(y, from[1]), Math.max(x, from[0]), Math.max(y, from[1]));
+                view.invalidate();
                 if (e.getAction() != MotionEvent.ACTION_UP) return true;
+                if (box.width() < 20 || box.height() < 20) { toast("กรอบเล็กไป ลากใหม่"); return true; }
                 Img i = new Img();
-                i.x = Math.max(0, Math.min((int) e.getRawX() - 60, full.getWidth() - 120));
-                i.y = Math.max(0, Math.min((int) e.getRawY() - 60, full.getHeight() - 120));
-                i.b = Bitmap.createBitmap(full, i.x, i.y, 120, 120);
+                i.x = box.left;
+                i.y = box.top;
+                i.b = Bitmap.createBitmap(full, box.left, box.top, box.width(), box.height());
                 choose(i);
                 return true;
             });
             cover(v, 0x22FFFF00);
-            toast("แตะตรงจุดที่จะให้จำ");
+            toast("ลากกรอบครอบจุดที่จะให้จำ");
         }), 300);
     }
 
@@ -206,16 +271,20 @@ public class MacroService extends AccessibilityService {
     }
 
     boolean sees(Bitmap full, Img i) {
-        if (full == null || i.x + 120 > full.getWidth() || i.y + 120 > full.getHeight()) return false;
-        long diff = 0;
-        for (int x = 0; x < 120; x += 4)
-            for (int y = 0; y < 120; y += 4) {
+        if (full == null) return false;
+        int w = i.b.getWidth(), ht = i.b.getHeight();
+        if (i.x + w > full.getWidth() || i.y + ht > full.getHeight()) return false;
+        int sx = Math.max(1, w / 60), sy = Math.max(1, ht / 60);
+        long diff = 0, n = 0;
+        for (int x = 0; x < w; x += sx)
+            for (int y = 0; y < ht; y += sy) {
                 int a = full.getPixel(i.x + x, i.y + y), b = i.b.getPixel(x, y);
                 diff += Math.abs(Color.red(a) - Color.red(b))
                       + Math.abs(Color.green(a) - Color.green(b))
                       + Math.abs(Color.blue(a) - Color.blue(b));
+                n++;
             }
-        return diff / 900 < 40;
+        return diff / n < 40;
     }
 
     void play() {
