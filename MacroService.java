@@ -19,6 +19,7 @@ public class MacroService extends AccessibilityService {
     View panel, layer;
     WindowManager.LayoutParams layerLp;
     Img start, stop;
+    final List<Img> taps = new ArrayList<>();
     int run = 0;
     long last;
 
@@ -96,6 +97,8 @@ public class MacroService extends AccessibilityService {
             }
             writeImg(o, start);
             writeImg(o, stop);
+            o.writeInt(taps.size());
+            for (Img i : taps) writeImg(o, i);
             toast("บันทึกแล้ว");
         } catch (IOException e) { toast("บันทึกไม่สำเร็จ"); }
     }
@@ -131,6 +134,7 @@ public class MacroService extends AccessibilityService {
             }
             start = readImg(in);
             stop = readImg(in);
+            for (int n = in.readInt(); n > 0; n--) taps.add(readImg(in));
         } catch (FileNotFoundException e) {
             // ยังไม่เคยบันทึก
         } catch (IOException e) { toast("โหลดค่าเดิมไม่สำเร็จ"); }
@@ -212,6 +216,10 @@ public class MacroService extends AccessibilityService {
         box.addView(pic, new LinearLayout.LayoutParams(240, 240));
         choice(box, "Start", () -> start = i);
         choice(box, "End", () -> stop = i);
+        choice(box, "Retry", () -> {
+            taps.clear();
+            taps.add(i);
+        });
         cover(box, 0xAA000000);
     }
 
@@ -335,20 +343,34 @@ public class MacroService extends AccessibilityService {
         waitStart(run);
     }
 
+    Img found(Bitmap full) {
+        for (Img i : taps) if (sees(full, i)) return i;
+        return null;
+    }
+
+    // รอรูป Start ระหว่างนั้นถ้าเห็นรูป Retry ก็กดปุ่มนั้น
     void waitStart(int id) {
         if (id != run) return;
         shot(full -> {
             if (id != run) return;
-            if (sees(full, start)) { next(id, 0); watchStop(id); }
-            else h.postDelayed(() -> waitStart(id), 1000);
+            if (sees(full, start)) { next(id, 0); watchStop(id); return; }
+            Img i = found(full);
+            if (i != null) {
+                Step t = new Step();
+                t.x1 = t.x2 = i.x + i.b.getWidth() / 2f;
+                t.y1 = t.y2 = i.y + i.b.getHeight() / 2f;
+                t.dur = 80;
+                gesture(t);
+            }
+            h.postDelayed(() -> waitStart(id), 1500);
         });
     }
 
     void watchStop(int id) {
-        if (id != run || stop == null) return;
+        if (id != run || (stop == null && taps.isEmpty())) return;
         h.postDelayed(() -> shot(full -> {
             if (id != run) return;
-            if (sees(full, stop)) {
+            if ((stop != null && sees(full, stop)) || found(full) != null) {
                 run++;
                 toast("จบรอบ รอรูป Start ใหม่");
                 waitStart(run);
