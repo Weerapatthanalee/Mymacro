@@ -30,7 +30,7 @@ public class MacroService extends AccessibilityService {
     protected void onServiceConnected() {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         showPanel();
-        load();
+        load(prefs().getInt("last", 1));
     }
 
     WindowManager.LayoutParams lp(int w, int ht) {
@@ -66,7 +66,7 @@ public class MacroService extends AccessibilityService {
         });
         add(body, "▶", this::play);
         add(body, "✕", this::halt);
-        add(body, "💾", this::save);
+        add(body, "💾", this::slots);
         root.addView(body);
         panel = root;
         wm.addView(panel, lp(-2, -2));
@@ -86,9 +86,8 @@ public class MacroService extends AccessibilityService {
         return b;
     }
 
-    void save() {
-        halt();
-        try (DataOutputStream o = new DataOutputStream(openFileOutput("macro.dat", MODE_PRIVATE))) {
+    void save(int slot) {
+        try (DataOutputStream o = new DataOutputStream(openFileOutput(file(slot), MODE_PRIVATE))) {
             o.writeInt(steps.size());
             for (Step t : steps) {
                 o.writeFloat(t.x1); o.writeFloat(t.y1); o.writeFloat(t.x2); o.writeFloat(t.y2);
@@ -123,8 +122,10 @@ public class MacroService extends AccessibilityService {
         return i;
     }
 
-    void load() {
-        try (DataInputStream in = new DataInputStream(openFileInput("macro.dat"))) {
+    void load(int slot) {
+        try (DataInputStream in = new DataInputStream(openFileInput(file(slot)))) {
+            steps.clear();
+            taps.clear();
             for (int n = in.readInt(); n > 0; n--) {
                 Step t = new Step();
                 t.x1 = in.readFloat(); t.y1 = in.readFloat(); t.x2 = in.readFloat(); t.y2 = in.readFloat();
@@ -139,6 +140,60 @@ public class MacroService extends AccessibilityService {
         } catch (FileNotFoundException e) {
             // ยังไม่เคยบันทึก
         } catch (IOException e) { toast("โหลดค่าเดิมไม่สำเร็จ"); }
+    }
+
+    android.content.SharedPreferences prefs() { return getSharedPreferences("slots", MODE_PRIVATE); }
+
+    // ช่อง 1 ใช้ไฟล์เดิม
+    String file(int slot) { return slot == 1 ? "macro.dat" : "macro" + slot + ".dat"; }
+
+    void slots() {
+        halt();
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setGravity(Gravity.CENTER_HORIZONTAL);
+        for (int n = 1; n <= 3; n++) {
+            final int slot = n;
+            boolean used = getFileStreamPath(file(slot)).exists();
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER);
+            EditText name = new EditText(this);
+            name.setText(prefs().getString("name" + slot, ""));
+            name.setHint("ช่อง " + slot + (used ? " (ชื่อแมพ)" : " (ว่าง)"));
+            name.setTextColor(Color.WHITE);
+            name.setHintTextColor(Color.GRAY);
+            name.setSingleLine();
+            name.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            row.addView(name, new LinearLayout.LayoutParams(500, -2));
+            Button keep = new Button(this);
+            keep.setText("เซฟ");
+            boolean[] sure = {!used};
+            keep.setOnClickListener(v -> {
+                if (!sure[0]) { sure[0] = true; keep.setText("กดอีกทีเพื่อทับ"); return; }
+                prefs().edit().putString("name" + slot, name.getText().toString()).putInt("last", slot).apply();
+                save(slot);
+                halt();
+            });
+            row.addView(keep);
+            Button open = new Button(this);
+            open.setText("โหลด");
+            open.setEnabled(used);
+            open.setOnClickListener(v -> {
+                load(slot);
+                prefs().edit().putInt("last", slot).apply();
+                halt();
+                toast("โหลดช่อง " + slot + " " + name.getText());
+            });
+            row.addView(open);
+            list.addView(row);
+        }
+        Button close = new Button(this);
+        close.setText("ปิด");
+        close.setOnClickListener(v -> halt());
+        list.addView(close, new LinearLayout.LayoutParams(-2, -2));
+        cover(list, 0xEE000000);
+        layerLp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        wm.updateViewLayout(layer, layerLp);
     }
 
     void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
